@@ -9,7 +9,7 @@
   };
 
   inputs = {
-    librelane.url = "github:librelane/librelane/leo/update-pdks";
+    librelane.url = "github:librelane/librelane/dev";
 
     vogls.url = "github:coastalwhite/vogls/b7cab565bf844472a40d652be87e2c0a5c7d4ce4";
 
