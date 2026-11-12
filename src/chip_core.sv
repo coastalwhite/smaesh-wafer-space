@@ -75,6 +75,14 @@ module chip_core #(
     logic _unused;
     assign _unused = &bidir_in;
 
+    // Making the reset buffered instead of directly wiring it from the port,
+    // greatly reduces the amount of buffering needed.
+    logic [1:0] rst_n_sync;
+    always_ff @(posedge clk) begin
+        rst_n_sync <= {rst_n_sync[0], rst_n};
+    end
+    wire rst_n_q = rst_n_sync[1];
+
     // ------------------------------------------------------------------
     // SMAesH driver
     // ------------------------------------------------------------------
@@ -84,7 +92,7 @@ module chip_core #(
 
     smaesh_driver driver (
         .clk     (clk),
-        .rst_n   (rst_n),
+        .rst_n   (rst_n_q),
 
         .Rx      (input_in[SMAESH_RX_PAD]),
         .Tx      (smaesh_tx),
@@ -105,7 +113,7 @@ module chip_core #(
     logic [NUM_COUNT_PADS-1:0] count;
 
     always_ff @(posedge clk) begin
-        if (!rst_n) begin
+        if (!rst_n_q) begin
             count <= '0;
         end else begin
             if (count_en) begin

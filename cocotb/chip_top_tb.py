@@ -68,6 +68,9 @@ async def start_up(dut):
         await enable_power(dut)
     await start_clock(dut.clk_PAD)
     await reset(dut.rst_n_PAD)
+    # chip_core passes rst_n through a two-flop synchronizer, so the logic
+    # leaves reset two clocks after the pad does. Give it a little margin.
+    await ClockCycles(dut.clk_PAD, 4)
 
 
 @cocotb.test()
