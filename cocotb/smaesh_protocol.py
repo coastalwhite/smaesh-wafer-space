@@ -1,26 +1,42 @@
 # SPDX-FileCopyrightText: © 2025 Project Template Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""The bit-serial protocol spoken by the SMAesH driver.
+"""The byte-wide protocol spoken by the SMAesH driver.
 
-The driver moves one bit per clock on Rx/Tx, with no framing. A run is:
+The driver moves one byte per clock on DataIn/DataOut and is strobe-paced in
+both directions: it accepts a byte, or advances to the next result byte, only
+on cycles where Strobe is high. A host therefore never has to stay
+cycle-aligned with the chip for a whole frame -- it can stall anywhere by
+dropping Strobe -- which is the main thing this protocol buys over the
+bit-serial one it replaces.
 
-    1                       wake bit, leaves STATE_DEFAULT
-    1 bit                   ImplSelect (M2 / M3)
-    2 bits                  ModeSelect (SBox / AES128 / AES192 / AES256)
-    1 bit                   ModeDecrypt
+A run is one header byte and then three fields:
+
+    1 byte                  header (below)
     128*d bits              Din    -- the shared plaintext
     d*keysize bits          Key    -- the shared key
     80 bits                 Seed   -- PRNG seed
 
-then the driver pulses Tx high for one cycle and shifts out 128*d bits of
-shared result. Everything is least-significant bit first.
+after which the driver raises Done and holds it for the whole readout, over
+which it presents 128*d bits of shared result a byte at a time. Every field
+is a whole number of bytes. Within a byte, and within a field, everything is
+most-significant first.
+
+The header byte is
+
+    bit 0       must be 1; a strobed byte with it clear is rejected and the
+                driver stays idle, so a stale or floating bus cannot start a
+                run. It is what the bit-serial protocol's wake bit became.
+    bit 1       ImplSelect (M2 / M3)
+    bits 3:2    ModeSelect (SBox / AES128 / AES192 / AES256)
+    bit 4       ModeDecrypt
+    bits 7:5    unused, send 0
+
+so the whole configuration is selected in the frame's first cycle rather than
+over four of them. `header_byte` is the single definition of that layout.
 
 ModeSelect.SBOX is a shorter frame over one byte instead of a block:
 
-    1                       wake bit
-    1 bit                   ImplSelect
-    2 bits                  ModeSelect = SBOX
-    1 bit                   ModeDecrypt
+    1 byte                  header
     8*d bits                Din    -- the shared input byte
     18*d*(d-1) bits         Rnd    -- gadget randomness, in the Key field
                                       (36 bits at d=2, 108 at d=3)
@@ -31,20 +47,31 @@ receive path as soon as the Rnd field is in. It evaluates a single masked
 S-box through the driver's own gen_sbox pair rather than through either
 smaesh_hpc, and ModeDecrypt picks the inverse S-box.
 
+Rnd is the one field that is not a whole number of bytes -- 36 and 108 bits
+are both four short -- so it travels in 5 and 14 bytes with four zero bits
+padding the *head* of the field, i.e. the top nibble of its first byte. That
+is not a free choice. The driver's receive registers are plain left shifts, so
+the last byte in lands in the register's low bits and head padding leaves the
+randomness exactly where the gadgets' rnd_bus*w slices already read it, in
+Key[35:0] / Key[107:0]; padding the tail would move every slice. `send_bytes`
+gets this right for any field width without a special case, because sending a
+value big-endian in ceil(nbits/8) bytes *is* head-padding it.
+
 `d` is the number of shares, selected by the ImplSelect bit: the driver
 instantiates one smaesh_hpc at d=2 and one at d=3, and the bit picks which
 one the run goes through. It also sets every field width above, so the whole
-frame length depends on it -- see `nshares` throughout this module.
+frame length depends on it -- see `nshares` throughout this module. The
+longest frame, AES-256 at d=3, is 155 bytes in and 48 out.
 
 Sharing follows SMAesH's "stridded" convention: share i occupies the i'th
 128-bit slice, each share little-endian. An unmasked value is therefore sent
 as itself with the remaining d-1 shares zero, and the result is recombined by
 XORing all d slices together.
 
-The protocol does not care where the two signals are probed, so `SmaeshLink`
+The protocol does not care where the signals are probed, so `SmaeshLink`
 takes callables rather than signal handles: smaesh_driver_tb drives the
-driver's own Rx/Tx ports, and chip_top_tb drives the same exchange through
-the chip's pads.
+driver's own ports, and chip_top_tb drives the same exchange through the
+chip's pads.
 """
 
 import re
@@ -92,6 +119,24 @@ MODE_FOR_KEYSIZE = {
     192: ModeSelect.AES192,
     256: ModeSelect.AES256,
 }
+
+
+def header_byte(nshares, mode, decrypt=False) -> int:
+    """The frame's first byte: the whole configuration in one cycle.
+
+    Bit 0 is the "this is a real header" marker the driver checks; see the
+    module docstring for the layout. This is the only place that layout is
+    written down -- tb_post_impl.v mirrors it, and an SPI front-end feeding
+    the same FSM sends the same byte.
+    """
+    assert nshares in NSHARES, f"nshares must be one of {NSHARES}, got {nshares}"
+    assert 0 <= mode <= 3, f"mode must be a 2-bit ModeSelect, got {mode}"
+    return (
+        1
+        | (IMPL_FOR_NSHARES[nshares] << 1)
+        | (mode << 2)
+        | ((ModeDecrypt.DECRYPT if decrypt else ModeDecrypt.ENCRYPT) << 4)
+    )
 
 
 def _gf_mul(a, b):
@@ -219,64 +264,92 @@ def check(got, expected_bytes, what, key, data_in):
 
 
 class SmaeshLink:
-    """One end of the driver's bit-serial link.
+    """One end of the driver's byte-wide link.
 
-    `set_rx(bit)` drives Rx and `get_tx()` samples Tx; both are supplied by
-    the testbench so that the same exchange works against the driver's ports
-    or against the chip's pads.
+    `set_data_in(byte)` and `set_strobe(bit)` drive the receive side,
+    `get_data_out()` and `get_done()` sample the transmit side; all four are
+    supplied by the testbench so that the same exchange works against the
+    driver's ports or against the chip's pads.
     """
 
-    def __init__(self, clk, set_rx, get_tx):
+    def __init__(self, clk, set_data_in, set_strobe, get_data_out, get_done):
         self.clk = clk
-        self._set_rx = set_rx
-        self._get_tx = get_tx
+        self._set_data_in = set_data_in
+        self._set_strobe = set_strobe
+        self._get_data_out = get_data_out
+        self._get_done = get_done
 
     def idle(self):
-        """Park the line low, which is what the driver treats as 'no request'."""
-        self._set_rx(0)
+        """Park the bus: Strobe low, so nothing on DataIn is consumed."""
+        self._set_strobe(0)
+        self._set_data_in(0)
 
-    async def send_bits(self, value: int, nbits: int):
-        """Shift `value` in on Rx, most-significant bit first.
+    async def send_bytes(self, value: int, nbits: int, gap=0):
+        """Shift `value` in on DataIn, most-significant byte first.
 
-        MSB-first is what makes the driver's receive registers plain left-shift
-        registers: a bit arriving at time t lands at index nbits-1-t, so
-        value[j] always ends up at register bit j regardless of how many bits
-        this particular field carries. That matters because the field widths
-        vary with key size and share count, and the driver reads the key from
-        bit 0 upwards.
+        The field travels in ceil(nbits/8) bytes with `value` right-aligned in
+        them, which head-pads any field that is not a whole number of bytes --
+        see the module docstring for why that is the only correct choice for
+        the S-box randomness.
 
-        Rx is written just after an edge and sampled on the next one, which is
-        the edge this coroutine returns on.
+        Strobe stays high across a field, so contiguous fields move a byte per
+        clock. `gap` inserts that many Strobe-low cycles after each byte, which
+        is how the stall path gets exercised; the driver must hold its state
+        and its counter across them.
+
+        DataIn is written just after an edge and sampled on the next one, which
+        is the edge this coroutine returns on.
         """
-        for i in range(nbits):
-            self._set_rx((value >> (nbits - 1 - i)) & 1)
+        for i in reversed(range((nbits + 7) // 8)):
+            self._set_data_in((value >> (8 * i)) & 0xFF)
+            self._set_strobe(1)
             await RisingEdge(self.clk)
+            for _ in range(gap):
+                self._set_strobe(0)
+                await RisingEdge(self.clk)
 
-    async def recv_result(self, nbits: int, timeout_cycles=20_000) -> int:
-        """Wait for the Tx start pulse, then shift out `nbits` of result.
+    async def send_byte(self, value: int, gap=0):
+        """One byte, for the header and for malformed-frame tests."""
+        await self.send_bytes(value, 8, gap=gap)
 
-        Tx is combinational on State/StateCtr, so it is sampled mid-cycle on
-        the falling edge rather than racing the posedge that changes it.
+    async def recv_result(self, nbits: int, timeout_cycles=20_000, gap=0) -> int:
+        """Wait for Done, then clock out `nbits` of result a byte at a time.
+
+        Done and DataOut are combinational on State, so they are sampled
+        mid-cycle on the falling edge rather than racing the posedge that
+        changes them.
         """
         for _ in range(timeout_cycles):
             await FallingEdge(self.clk)
-            if self._get_tx() == 1:
+            if self._get_done() == 1:
                 break
         else:
             raise AssertionError(
-                f"no Tx start pulse within {timeout_cycles} cycles -- the driver "
+                f"Done never rose within {timeout_cycles} cycles -- the driver "
                 "never reached STATE_TX_START"
             )
 
-        # That pulse was STATE_TX_START; the next cycle carries the top bit.
-        # Most-significant bit first, matching send_bits.
+        # Done rises in STATE_TX_START, which is a setup cycle that advances
+        # whatever Strobe does; one more falling edge puts us in STATE_TX_SEND,
+        # where Strobe is what moves to the next byte.
+        await FallingEdge(self.clk)
+
         result = 0
-        for _ in range(nbits):
+        for _ in range((nbits + 7) // 8):
+            result = (result << 8) | int(self._get_data_out())
+            self._set_strobe(1)
+            await RisingEdge(self.clk)
+            self._set_strobe(0)
+            for _ in range(gap):
+                await RisingEdge(self.clk)
             await FallingEdge(self.clk)
-            result = (result << 1) | int(self._get_tx())
+
+        self._set_strobe(0)
         return result
 
-    async def run_sbox(self, value: int, rnd=None, decrypt=False, nshares=2) -> int:
+    async def run_sbox(
+        self, value: int, rnd=None, decrypt=False, nshares=2, gap=0
+    ) -> int:
         """Drive one standalone masked S-box evaluation and return the byte.
 
         `rnd` is the gadget randomness, which the host supplies rather than a
@@ -295,21 +368,20 @@ class SmaeshLink:
             f"rnd must fit {rnd_bits} bits at d={nshares}, got {rnd:#x}"
         )
 
-        await self.send_bits(1, 1)
-
-        await self.send_bits(IMPL_FOR_NSHARES[nshares], 1)
-        await self.send_bits(ModeSelect.SBOX, 2)
-        await self.send_bits(
-            ModeDecrypt.DECRYPT if decrypt else ModeDecrypt.ENCRYPT, 1
+        await self.send_byte(header_byte(nshares, ModeSelect.SBOX, decrypt), gap=gap)
+        await self.send_bytes(
+            share_unmasked(bytes([value]), nshares), byte_bits, gap=gap
         )
-        await self.send_bits(share_unmasked(bytes([value]), nshares), byte_bits)
         # The Key field carries the randomness in this mode, and there is no
-        # Seed field -- the driver starts computing as soon as this is in.
-        await self.send_bits(rnd, rnd_bits)
+        # Seed field -- the driver starts computing as soon as this is in. This
+        # is the field whose width is not a byte multiple; send_bytes pads it.
+        await self.send_bytes(rnd, rnd_bits, gap=gap)
 
         self.idle()
 
-        result = recombine(await self.recv_result(byte_bits), nshares, nbytes=1)
+        result = recombine(
+            await self.recv_result(byte_bits, gap=gap), nshares, nbytes=1
+        )
 
         self.idle()
         await RisingEdge(self.clk)
@@ -317,7 +389,7 @@ class SmaeshLink:
 
         return result
 
-    async def run_block(self, key, plaintext, decrypt=False, nshares=2) -> int:
+    async def run_block(self, key, plaintext, decrypt=False, nshares=2, gap=0) -> int:
         """Drive one full encryption/decryption and return the recombined result.
 
         `nshares` picks the implementation (2 -> M2, 3 -> M3) and so sets the
@@ -329,29 +401,23 @@ class SmaeshLink:
         mode = MODE_FOR_KEYSIZE[keysize]
         din_bits = shared_bits(nshares)
 
-        # Wake the FSM out of STATE_DEFAULT.
-        await self.send_bits(1, 1)
-
-        await self.send_bits(IMPL_FOR_NSHARES[nshares], 1)
-        await self.send_bits(mode, 2)
-        await self.send_bits(
-            ModeDecrypt.DECRYPT if decrypt else ModeDecrypt.ENCRYPT, 1
+        # The header both starts the frame and selects the configuration.
+        await self.send_byte(header_byte(nshares, mode, decrypt), gap=gap)
+        await self.send_bytes(share_unmasked(plaintext, nshares), din_bits, gap=gap)
+        await self.send_bytes(
+            share_unmasked(key, nshares), shared_bits(nshares, keysize), gap=gap
         )
-        await self.send_bits(share_unmasked(plaintext, nshares), din_bits)
-        await self.send_bits(
-            share_unmasked(key, nshares), shared_bits(nshares, keysize)
-        )
-        await self.send_bits(SEED, 80)
+        await self.send_bytes(SEED, 80, gap=gap)
 
-        # Idle the line while the core reseeds, loads the key and runs.
+        # Idle the bus while the core reseeds, loads the key and runs.
         self.idle()
 
-        result = recombine(await self.recv_result(din_bits), nshares)
+        result = recombine(await self.recv_result(din_bits, gap=gap), nshares)
 
-        # recv_result returns mid-cycle on the last transmitted bit, and it is
-        # the *next* rising edge that leaves STATE_TX_SEND. Driving a wake bit
-        # before then would spend it in a state that ignores Rx, so settle into
-        # STATE_DEFAULT with the line idle before returning.
+        # recv_result returns mid-cycle on the last transmitted byte, and it is
+        # the *next* rising edge that leaves STATE_TX_SEND. Strobing a header
+        # before then would spend it in a state that ignores the bus, so settle
+        # into STATE_DEFAULT idle before returning.
         self.idle()
         await RisingEdge(self.clk)
         await RisingEdge(self.clk)
