@@ -134,3 +134,15 @@ sim-smaesh: smaesh-hdl ## Run the SMAesH driver testbench with cocotb
 sim-smaesh-view: ## View SMAesH driver waveforms in GTKWave (needs WAVES=1 run)
 	gtkwave cocotb/sim_build/dump.vcd
 .PHONY: sim-smaesh-view
+
+# The LibreLane run to simulate.
+FINAL_DIR ?= $(MAKEFILE_DIR)/final
+
+# Timing corner to annotate.
+CORNER ?= max_ff_n40C_5v50
+
+dv: ## Run the post-implementation testbenches
+	FINAL_DIR=$(FINAL_DIR) CORNER=$(CORNER) \
+	PDK_ROOT=$(PDK_ROOT) PDK=$(PDK) SCL=$(SCL) PAD=$(PAD) \
+	  $(MAKEFILE_DIR)/dv/run.sh $(DV_FLAGS)
+.PHONY: dv

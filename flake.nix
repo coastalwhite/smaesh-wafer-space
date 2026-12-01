@@ -11,6 +11,8 @@
   inputs = {
     librelane.url = "github:librelane/librelane/dev";
 
+    vogls.url = "github:coastalwhite/vogls/b7cab565bf844472a40d652be87e2c0a5c7d4ce4";
+
     # The SMAesH IP and its nested COMPRESS dependency, as plain sources.
     #
     # These duplicate the git submodule pins (ip/SMAesH, and its own
@@ -32,6 +34,7 @@
     {
       self,
       librelane,
+      vogls,
       smaesh,
       compress,
       ...
@@ -91,6 +94,7 @@
               # Simulation
               iverilog
               verilator
+              vogls.packages.${system}.default
 
               # Verilator compiles the simulation to C++, so cocotb's
               # verilator runner needs a host compiler on PATH. Icarus is
@@ -102,8 +106,8 @@
               gtkwave
               surfer
 
-							# KLayout
-							klayout
+              # KLayout
+              klayout
             ];
 
             extra-python-packages =

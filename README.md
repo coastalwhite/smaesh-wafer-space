@@ -34,7 +34,7 @@ To compile the SMAesH source code run `nix build .#smaesh-hdl`.
 To synthesize the netlist, run `make librelane`. This will take a while and
 place all final artifacts in a `final/` directory.
 
-RTL testing is done by `make sim`, but gate-level testing is still a TODO.
+RTL testing is done by `make sim` and post-implementation testing is `make dv`.
 
 [Template]: https://github.com/wafer-space/gf180mcu-project-template
 [SMAesH]: https://github.com/simple-crypto/SMAesH
