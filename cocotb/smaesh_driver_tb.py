@@ -69,6 +69,8 @@ async def start_clock(dut):
 async def reset(dut):
     dut.DataIn.value = 0
     dut.Strobe.value = 0
+    # Only the SPI front-end ever raises this; see spi_slave.sv.
+    dut.Abort.value = 0
     dut.rst_n.value = 0
     await Timer(5 * CLK_PERIOD_NS, "ns")
     dut.rst_n.value = 1

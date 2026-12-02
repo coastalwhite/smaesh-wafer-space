@@ -18,6 +18,12 @@ module smaesh_driver(
     output wire [7:0] DataOut,
     output wire Done,
 
+    // Abandon a frame that is still being received and go back to idle.
+    input wire Abort,
+
+    // The state register.
+    output wire [3:0] StateDbg,
+
 	output wire Trigger
 );
     // Input sharing, then the result sharing. Their lifetimes do not overlap.
@@ -318,6 +324,11 @@ module smaesh_driver(
     wire TxActive = (State == STATE_TX_START) | (State == STATE_TX_SEND);
 
     assign Done = TxActive;
+    assign StateDbg = State;
+
+    wire AbortOk = (State == STATE_RX_DATA_IN)
+                 | (State == STATE_RX_KEY_IN)
+                 | (State == STATE_RX_SEED);
     assign DataOut = TxActive
 	    ? (SboxMode
 	        ? ((ImplSelect == IMPL_M2) ? Data[2*8 - 1 -: 8] : Data[3*8 - 1 -: 8])
@@ -465,6 +476,12 @@ module smaesh_driver(
 
             default: State <= STATE_DEFAULT;
         endcase
+
+        // After the case, so it wins over whatever the current state assigned.
+        if (Abort & AbortOk) begin
+            State    <= STATE_DEFAULT;
+            StateCtr <= 10'b0;
+        end
         end
     end
 endmodule

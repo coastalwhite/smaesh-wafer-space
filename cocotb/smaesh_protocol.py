@@ -77,7 +77,7 @@ chip's pads.
 import re
 from pathlib import Path
 
-from cocotb.triggers import FallingEdge, RisingEdge
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 
 REPO_PATH = Path(__file__).resolve().parent.parent
 
@@ -284,6 +284,13 @@ class SmaeshLink:
         self._set_strobe(0)
         self._set_data_in(0)
 
+    async def begin_frame(self):
+        """Called before a frame's first byte. The parallel bus has no framing
+        to open; SpiLink opens its write window here."""
+
+    async def end_frame(self):
+        """Called after a frame's result has been read."""
+
     async def send_bytes(self, value: int, nbits: int, gap=0):
         """Shift `value` in on DataIn, most-significant byte first.
 
@@ -368,6 +375,7 @@ class SmaeshLink:
             f"rnd must fit {rnd_bits} bits at d={nshares}, got {rnd:#x}"
         )
 
+        await self.begin_frame()
         await self.send_byte(header_byte(nshares, ModeSelect.SBOX, decrypt), gap=gap)
         await self.send_bytes(
             share_unmasked(bytes([value]), nshares), byte_bits, gap=gap
@@ -386,6 +394,7 @@ class SmaeshLink:
         self.idle()
         await RisingEdge(self.clk)
         await RisingEdge(self.clk)
+        await self.end_frame()
 
         return result
 
@@ -402,6 +411,7 @@ class SmaeshLink:
         din_bits = shared_bits(nshares)
 
         # The header both starts the frame and selects the configuration.
+        await self.begin_frame()
         await self.send_byte(header_byte(nshares, mode, decrypt), gap=gap)
         await self.send_bytes(share_unmasked(plaintext, nshares), din_bits, gap=gap)
         await self.send_bytes(
@@ -413,6 +423,7 @@ class SmaeshLink:
         self.idle()
 
         result = recombine(await self.recv_result(din_bits, gap=gap), nshares)
+        await self.end_frame()
 
         # recv_result returns mid-cycle on the last transmitted byte, and it is
         # the *next* rising edge that leaves STATE_TX_SEND. Strobing a header
@@ -422,4 +433,118 @@ class SmaeshLink:
         await RisingEdge(self.clk)
         await RisingEdge(self.clk)
 
+        return result
+
+
+class SpiLink(SmaeshLink):
+    """The same exchange over the SPI front-end, in SPI mode 0, MSB first.
+
+    Every SPI transfer is full duplex, so it always delivers a byte and a
+    Strobe to the FSM -- and a Strobe during the readout consumes a result
+    byte. A status poll is therefore indistinguishable from a readout unless
+    the front-end is told which is meant, so a CS-low window is one or the
+    other, keyed off the first byte's bit 0 (see spi_slave.sv):
+
+      * a **write window** carries the request: the header, whose bit 0 is
+        always set, and then every field byte.
+      * a **read window** starts with a byte whose bit 0 is clear -- 0x00
+        here. That byte returns the status and is not passed to the FSM, so
+        polling disturbs nothing; each byte after it returns one result byte
+        and advances the readout.
+
+    so a frame is: one write window, then one-byte read windows until the
+    status shows Done, then a read window of 1 + N bytes.
+
+    CS must not go high until the last byte of a window has been consumed --
+    the Strobe lands a few core clocks after the final SCK edge, and a CS rise
+    while the FSM is still receiving aborts the frame on purpose. `settle`
+    is that margin.
+    """
+
+    def __init__(
+        self, clk, set_sck, set_cs_n, set_mosi, get_miso, half=4, settle=8
+    ):
+        # The parallel callables are unused; SPI drives the FSM through the
+        # front-end rather than through DataIn/Strobe.
+        super().__init__(clk, None, None, None, None)
+        self._set_sck = set_sck
+        self._set_cs_n = set_cs_n
+        self._set_mosi = set_mosi
+        self._get_miso = get_miso
+        # Core clocks per SCK half-period. 4 means SCK = clk/8, inside the
+        # front-end's SCK <= clk/4 ceiling.
+        self.half = half
+        self.settle = settle
+
+    def idle(self):
+        """Park SCK low. CS is the frame's business, not this method's."""
+        self._set_sck(0)
+
+    async def _open(self):
+        self._set_sck(0)
+        self._set_cs_n(0)
+        await ClockCycles(self.clk, self.settle)
+
+    async def _close(self):
+        await ClockCycles(self.clk, self.settle)
+        self._set_cs_n(1)
+        await ClockCycles(self.clk, self.settle)
+
+    async def _xfer(self, tx_byte: int) -> int:
+        """One 8-bit full-duplex transfer. Returns what came back on MISO.
+
+        Mode 0: MOSI is set up while SCK is low and the master samples MISO on
+        the rising edge, so MISO is read just before SCK is driven high.
+        """
+        rx = 0
+        for i in range(8):
+            self._set_mosi((tx_byte >> (7 - i)) & 1)
+            await ClockCycles(self.clk, self.half)
+            rx = (rx << 1) | int(self._get_miso())
+            self._set_sck(1)
+            await ClockCycles(self.clk, self.half)
+            self._set_sck(0)
+        return rx
+
+    async def begin_frame(self):
+        await self._open()
+
+    async def end_frame(self):
+        # recv_result closed the read window it opened.
+        pass
+
+    async def send_bytes(self, value: int, nbits: int, gap=0):
+        """`gap` has no meaning here: SCK already paces every byte."""
+        for i in reversed(range((nbits + 7) // 8)):
+            await self._xfer((value >> (8 * i)) & 0xFF)
+
+    async def send_byte(self, value: int, gap=0):
+        await self._xfer(value)
+
+    async def recv_result(self, nbits: int, timeout_cycles=20_000, gap=0) -> int:
+        # Close the write window the frame opened, then poll.
+        await self._close()
+
+        per_poll = 16 * self.half + 3 * self.settle
+        for _ in range(timeout_cycles // per_poll + 1):
+            await self._open()
+            status = await self._xfer(0x00)
+            await self._close()
+            if status & 0x80:
+                break
+        else:
+            raise AssertionError(
+                f"Done never set in the SPI status byte within "
+                f"{timeout_cycles} cycles (last status {status:#04x}, "
+                f"State={status & 0xF:#x})"
+            )
+
+        await self._open()
+        await self._xfer(0x00)  # byte 0 of a read window is the status
+
+        result = 0
+        for _ in range((nbits + 7) // 8):
+            result = (result << 8) | await self._xfer(0x00)
+
+        await self._close()
         return result

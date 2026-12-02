@@ -10,7 +10,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import Timer, RisingEdge, ClockCycles
 from cocotb_tools.runner import get_runner
 
-from smaesh_protocol import SmaeshLink, check, load_kat
+from smaesh_protocol import SmaeshLink, SpiLink, check, header_byte, load_kat
 
 proj_path = Path(__file__).resolve().parent
 repo_path = proj_path.parent
@@ -34,9 +34,15 @@ chip_top = "chip_top"
 hdl_toplevel = "chip_top_wrapper"
 
 
-async def set_defaults(dut):
+async def set_defaults(dut, spi=False):
     dut.data_in.value = 0
     dut.strobe.value = 0
+    # The strap is sampled while reset is asserted, so it has to be settled
+    # before start_up releases rst_n. 0 selects the parallel bus.
+    dut.ifselect_strap.value = 1 if spi else 0
+    dut.spi_sck.value = 0
+    dut.spi_cs_n.value = 1
+    dut.spi_mosi.value = 0
 
 async def enable_power(dut):
     dut.VDD.value = 1
@@ -61,9 +67,9 @@ async def reset(reset, active_low=True, time_ns=1000):
     cocotb.log.info("Reset deasserted.")
 
 
-async def start_up(dut):
+async def start_up(dut, spi=False):
     """Startup sequence"""
-    await set_defaults(dut)
+    await set_defaults(dut, spi=spi)
     if gl:
         await enable_power(dut)
     await start_clock(dut.clk)
@@ -89,6 +95,24 @@ def smaesh_link(dut):
         return int(dut.done.value)
 
     return SmaeshLink(dut.clk, set_data_in, set_strobe, get_data_out, get_done)
+
+
+def spi_link(dut):
+    """A SpiLink onto the chip's SPI pads."""
+
+    def set_sck(bit):
+        dut.spi_sck.value = bit
+
+    def set_cs_n(bit):
+        dut.spi_cs_n.value = bit
+
+    def set_mosi(bit):
+        dut.spi_mosi.value = bit
+
+    def get_miso():
+        return int(dut.spi_miso.value)
+
+    return SpiLink(dut.clk, set_sck, set_cs_n, set_mosi, get_miso)
 
 
 @cocotb.test()
@@ -137,6 +161,80 @@ async def test_smaesh_aes128(dut):
     )
 
 
+@cocotb.test()
+async def test_spi_aes128(dut):
+    """One AES-128 vector through the SPI front-end instead of the pads.
+
+    The same vector as test_smaesh_aes128, and deliberately the same
+    SmaeshLink.run_block above it: the whole point of Q12's front-end-only
+    design is that the FSM cannot tell the interfaces apart, so if this passes
+    and the parallel test passes, the shared path is proven once and does not
+    need the full configuration matrix a second time.
+
+    It also exercises the window protocol end to end -- a write window, status
+    polling with one-byte read windows, and a 1+N-byte read window -- and the
+    status byte's Done bit, which is the only thing telling the host when to
+    stop polling.
+    """
+    logger = logging.getLogger("chip_top_tb")
+
+    await start_up(dut, spi=True)
+    await RisingEdge(dut.clk)
+
+    key, plaintext, ciphertext = load_kat("ECBGFSbox128.rsp", limit=1)[0]
+
+    trigger_seen = False
+
+    async def watch_trigger():
+        nonlocal trigger_seen
+        while True:
+            await RisingEdge(dut.clk)
+            if int(dut.trigger.value) == 1:
+                trigger_seen = True
+
+    watcher = cocotb.start_soon(watch_trigger())
+
+    got = await spi_link(dut).run_block(key, plaintext)
+    watcher.cancel()
+
+    check(got, ciphertext, "AES-128 ciphertext over SPI", key, plaintext)
+    assert trigger_seen, "Trigger never pulsed during the SPI run"
+
+    logger.info(
+        "AES-128 over SPI: %s -> %s",
+        plaintext.hex(),
+        got.to_bytes(16, "little").hex(),
+    )
+
+
+@cocotb.test()
+async def test_spi_abort_recovers(dut):
+    """Deasserting CS part way through a write window abandons the frame.
+
+    This is the thing the parallel interface has no equivalent of: a host that
+    loses sync there needs rst_n, whereas an SPI host just drops CS. The proof
+    is that a complete frame works immediately afterwards -- without the
+    abort, the FSM would still be sitting in STATE_RX_DATA_IN waiting for the
+    rest of the truncated frame, and the next header would be swallowed as
+    plaintext.
+    """
+    await start_up(dut, spi=True)
+    await RisingEdge(dut.clk)
+
+    spi = spi_link(dut)
+
+    # A valid header and a few plaintext bytes, then CS high mid-field.
+    await spi._open()
+    await spi._xfer(header_byte(2, 0b01))  # AES-128, d=2, encrypt
+    for _ in range(5):
+        await spi._xfer(0x5A)
+    await spi._close()
+
+    key, plaintext, ciphertext = load_kat("ECBGFSbox128.rsp", limit=1)[0]
+    got = await spi.run_block(key, plaintext)
+    check(got, ciphertext, "AES-128 over SPI after an aborted frame", key, plaintext)
+
+
 def chip_top_runner():
 
     sources = []
@@ -170,8 +268,9 @@ def chip_top_runner():
         sources.append(proj_path / "../src/chip_top.sv")
         sources.append(proj_path / "../src/chip_core.sv")
 
-        # The SMAesH driver and the masked core it wraps.
+        # The SMAesH driver, its SPI front-end, and the masked core it wraps.
         sources.append(proj_path / "../src/smaesh_driver.sv")
+        sources.append(proj_path / "../src/spi_slave.sv")
         sources += sorted(smaesh_hdl.glob("*.sv"))
         sources += sorted(smaesh_hdl.glob("*.v"))
         includes.append(proj_path / "../src")
