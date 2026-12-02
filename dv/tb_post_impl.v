@@ -5,7 +5,14 @@ module tb;
     // ---------------------------------------------------------------- pads
 
     reg clk = 0, rst_n = 0;
-    reg rx = 0;
+
+    // Parallel interface.
+    reg [7:0] data_in = 0;
+    reg       strobe = 0;
+
+    // SPI, and the strap that selects it. The strap is sampled while reset is
+    // asserted, so do_reset takes which interface to come up in.
+    reg sck = 0, cs_n = 1, mosi = 0, strap = 0;
 
     wire clk_PAD, rst_n_PAD;
     wire [3:0] analog_PAD, input_PAD;
@@ -13,8 +20,17 @@ module tb;
 
     assign clk_PAD = clk;
     assign rst_n_PAD = rst_n;
-    // The other input pads stay low so the counter on the bidir pads does not run.
-    assign input_PAD = {3'b000, rx};
+
+    // Pad map, mirroring the localparams in src/chip_core.sv. Only the bits
+    // chip_core configures as inputs are driven here; the rest of bidir_PAD is
+    // driven by its pad cells, so every bit still has exactly one driver. The
+    // inactive interface's inputs have their buffers off, so driving both at
+    // once is harmless.
+    assign input_PAD = {1'b0, strap, cs_n, mosi};
+
+    assign bidir_PAD[9:2] = data_in;
+    assign bidir_PAD[18]  = strobe;
+    assign bidir_PAD[19]  = sck;
 
     chip_top dut (
         .clk_PAD(clk_PAD),
@@ -24,8 +40,10 @@ module tb;
         .input_PAD(input_PAD)
     );
 
-    wire tx = bidir_PAD[0];
-    wire trigger = bidir_PAD[1];
+    wire        done     = bidir_PAD[0];
+    wire        trigger  = bidir_PAD[1];
+    wire [7:0]  data_out = bidir_PAD[17:10];
+    wire        miso     = bidir_PAD[20];
 
     localparam integer CLK_PERIOD_NS = 50; // 20 MHz
     always #(CLK_PERIOD_NS / 2) clk = ~clk;
@@ -42,9 +60,17 @@ module tb;
                      MODE_AES192 = 2'b10,
                      MODE_AES256 = 2'b11;
 
-    // Cycles to wait for the Tx start pulse before giving up on a run. The
-    // longest frame (AES-256 at d=3) answers in a few hundred.
+    // Cycles to wait for Done before giving up on a run. The longest frame
+    // (AES-256 at d=3) answers in a few hundred.
     localparam integer TX_TIMEOUT = 20000;
+
+    // SPI pacing: core clocks per SCK half-period, so SCK = clk/8, inside the
+    // front-end's SCK <= clk/4 ceiling. SPI_SETTLE is the margin around a CS
+    // edge -- a Strobe lands a few core clocks after the final SCK edge, and a
+    // CS rise while the driver is still receiving aborts the frame on purpose.
+    localparam integer SPI_HALF = 4;
+    localparam integer SPI_SETTLE = 8;
+    localparam integer SPI_MAX_POLLS = 400;
 
     // Vectors held per key size; see init_vectors below.
     localparam integer VEC_PER_KEYSIZE = 4;
@@ -82,10 +108,17 @@ module tb;
 `else
     localparam integer SEL_SWAP = 0;
 `endif
+`ifdef ONLY_SPI
+    localparam integer SEL_SPI = 1;
+`else
+    localparam integer SEL_SPI = 0;
+`endif
 
     // With no ONLY_* define everything runs.
-    localparam integer ANY_SEL = SEL_SBOX | SEL_AES128 | SEL_AES192 | SEL_AES256 | SEL_SWAP;
+    localparam integer ANY_SEL = SEL_SBOX | SEL_AES128 | SEL_AES192 | SEL_AES256
+                               | SEL_SWAP | SEL_SPI;
     localparam integer DO_SWAP = ANY_SEL ? SEL_SWAP : 1;
+    localparam integer DO_SPI  = ANY_SEL ? SEL_SPI  : 1;
 
     function integer do_impl;
         input integer impl;
@@ -118,6 +151,21 @@ module tb;
     integer swap_impl [0:NSWAP-1];
     integer swap_d    [0:NSWAP-1];
     integer swap_dec  [0:NSWAP-1];
+
+    // The SPI smoke set. SPI is a front-end that hands bytes to the same FSM
+    // and cannot change its behaviour, so what needs proving is the front-end
+    // -- byte assembly, the window protocol, the status byte -- not the crypto
+    // again. One run per implementation covers every frame shape, and the
+    // fifth follows the fourth with no reset in between.
+    localparam integer NSPI = 5;
+    integer spi_impl [0:NSPI-1];
+    integer spi_d    [0:NSPI-1];
+    integer spi_dec  [0:NSPI-1];
+    // Chosen rather than derived: vectors 2 and 3 of each key size are the
+    // ECBKeySbox ones, whose plaintext is zero, so a *decrypt* run on them
+    // expects all-zeros and would pass even if the readout returned nothing.
+    // With only five runs there is no room for one that cannot fail.
+    integer spi_vec  [0:NSPI-1];
 
     task init_vectors;
         begin
@@ -191,6 +239,15 @@ module tb;
             swap_impl[5] = 0; swap_d[5] = 3; swap_dec[5] = 1;  // S-box   d=3 dec
             swap_impl[6] = 2; swap_d[6] = 2; swap_dec[6] = 1;  // AES-192 d=2 dec
             swap_impl[7] = 1; swap_d[7] = 3; swap_dec[7] = 0;  // AES-128 d=3 enc
+
+            // One per implementation, varying share count and direction so no
+            // two are the same shape; [4] repeats [3]'s implementation to run
+            // back-to-back over SPI without a reset.
+            spi_impl[0] = 0; spi_d[0] = 2; spi_dec[0] = 0; spi_vec[0] = 0;  // S-box   d=2 enc
+            spi_impl[1] = 1; spi_d[1] = 3; spi_dec[1] = 1; spi_vec[1] = 1;  // AES-128 d=3 dec
+            spi_impl[2] = 2; spi_d[2] = 2; spi_dec[2] = 0; spi_vec[2] = 2;  // AES-192 d=2 enc
+            spi_impl[3] = 3; spi_d[3] = 3; spi_dec[3] = 1; spi_vec[3] = 0;  // AES-256 d=3 dec
+            spi_impl[4] = 3; spi_d[4] = 2; spi_dec[4] = 0; spi_vec[4] = 3;  // AES-256 d=2 enc
         end
     endtask
 
@@ -224,30 +281,54 @@ module tb;
 
     // ------------------------------------------------------------ protocol
 
-    // Rx changes on the falling edge and is sampled by the driver on the next
-    // rising edge, so a bit written here lands in the driver's shift register
-    // one cycle later. Most-significant bit first.
-    task send;
+    // The byte protocol is specified in cocotb/smaesh_protocol.py; this is its
+    // Verilog equivalent, for both interfaces.
+
+    // A field travels in ceil(nbits/8) bytes with `value` right-aligned in
+    // them, most-significant byte first. That right-alignment is what head-pads
+    // the one field whose width is not a byte multiple -- the 36 and 108 bits
+    // of S-box randomness -- and head padding is the only placement that leaves
+    // the driver's rnd_bus slices where the gadgets already read them.
+    //
+    // data_in and strobe change on the falling edge and are sampled on the next
+    // rising edge. Strobe stays high across a field, so contiguous fields move
+    // a byte per clock.
+    task send_field;
         input [767:0] value;
         input integer nbits;
         integer i;
-        for (i = nbits - 1; i >= 0; i = i - 1) begin
+        for (i = (nbits + 7) / 8 - 1; i >= 0; i = i - 1) begin
             @(negedge clk);
-            rx = value[i];
+            data_in = value >> (8 * i);
+            strobe  = 1'b1;
         end
     endtask
 
-    // Park the line low, which the driver reads as "no request".
+    task send_byte;
+        input [7:0] value;
+        begin
+            send_field({760'b0, value}, 8);
+        end
+    endtask
+
+    // Park the bus: Strobe low, so nothing on data_in is consumed.
     task idle;
         begin
             @(negedge clk);
-            rx = 0;
+            data_in = 8'h00;
+            strobe  = 1'b0;
         end
     endtask
 
     task do_reset;
+        input use_spi;
         begin
-            rx = 0;
+            data_in = 8'h00;
+            strobe  = 1'b0;
+            sck     = 1'b0;
+            cs_n    = 1'b1;
+            mosi    = 1'b0;
+            strap   = use_spi;
             rst_n = 0;
             repeat (5) @(posedge clk);
             rst_n = 1;
@@ -257,15 +338,15 @@ module tb;
         end
     endtask
 
-    // Tx is combinational on the driver's state, so it is sampled mid-cycle on
-    // the falling edge rather than racing the posedge that changes it.
-    task wait_tx_start;
+    // Done is combinational on the driver's state, so it is sampled mid-cycle
+    // on the falling edge rather than racing the posedge that changes it.
+    task wait_done;
         output ok;
         integer i;
         begin
             ok = 1'b1;
             i = 0;
-            while (tx !== 1'b1 && ok === 1'b1) begin
+            while (done !== 1'b1 && ok === 1'b1) begin
                 @(negedge clk);
                 i = i + 1;
                 if (i == TX_TIMEOUT) ok = 1'b0;
@@ -273,17 +354,105 @@ module tb;
         end
     endtask
 
-    // That pulse was the start cycle; the next cycle carries the top bit.
-    task recv;
+    // Done rises in the start state, which advances whatever Strobe does; one
+    // more falling edge puts us in the send state, where Strobe is what moves
+    // to the next byte.
+    task recv_field;
         input integer nbits;
         output [383:0] res;
         integer i;
         begin
             res = 0;
-            for (i = 0; i < nbits; i = i + 1) begin
+            @(negedge clk);
+            for (i = 0; i < (nbits + 7) / 8; i = i + 1) begin
+                res = {res[375:0], data_out};
+                strobe = 1'b1;
+                @(posedge clk);
+                strobe = 1'b0;
                 @(negedge clk);
-                res = {res[382:0], tx};
             end
+        end
+    endtask
+
+    // ---------------------------------------------------------------- SPI
+    // Mode 0: MOSI is set up while SCK is low and the master samples MISO on
+    // the rising edge, so MISO is read just before SCK is driven high.
+    //
+    // A CS-low window is either a write window -- first byte's bit 0 set, so
+    // it is a header, and every byte in the window reaches the driver -- or a
+    // read window, whose first byte returns the status and is not passed on.
+    // See spi_slave.sv.
+    task spi_xfer;
+        input  [7:0] tx_byte;
+        output [7:0] rx_byte;
+        integer i;
+        begin
+            rx_byte = 8'h00;
+            for (i = 7; i >= 0; i = i - 1) begin
+                mosi = tx_byte[i];
+                repeat (SPI_HALF) @(posedge clk);
+                rx_byte = {rx_byte[6:0], miso};
+                sck = 1'b1;
+                repeat (SPI_HALF) @(posedge clk);
+                sck = 1'b0;
+            end
+        end
+    endtask
+
+    task spi_open;
+        begin
+            sck  = 1'b0;
+            cs_n = 1'b0;
+            repeat (SPI_SETTLE) @(posedge clk);
+        end
+    endtask
+
+    task spi_close;
+        begin
+            repeat (SPI_SETTLE) @(posedge clk);
+            cs_n = 1'b1;
+            repeat (SPI_SETTLE) @(posedge clk);
+        end
+    endtask
+
+    task spi_send_field;
+        input [767:0] value;
+        input integer nbits;
+        integer i;
+        reg [7:0] rx_ignored;
+        for (i = (nbits + 7) / 8 - 1; i >= 0; i = i - 1)
+            spi_xfer(value >> (8 * i), rx_ignored);
+    endtask
+
+    task spi_poll_done;
+        output ok;
+        integer i;
+        reg [7:0] status;
+        begin
+            ok = 1'b0;
+            for (i = 0; i < SPI_MAX_POLLS && ok !== 1'b1; i = i + 1) begin
+                spi_open;
+                spi_xfer(8'h00, status);
+                spi_close;
+                if (status[7]) ok = 1'b1;
+            end
+        end
+    endtask
+
+    task spi_recv_field;
+        input integer nbits;
+        output [383:0] res;
+        integer i;
+        reg [7:0] b;
+        begin
+            res = 0;
+            spi_open;
+            spi_xfer(8'h00, b);   // byte 0 of a read window is the status
+            for (i = 0; i < (nbits + 7) / 8; i = i + 1) begin
+                spi_xfer(8'h00, b);
+                res = {res[375:0], b};
+            end
+            spi_close;
         end
     endtask
 
@@ -309,17 +478,24 @@ module tb;
     reg [383:0] result;
     reg [127:0] got, expected;
     reg [1:0] mode;
+    reg [7:0] header;
     reg tx_ok;
     integer keybits, out_bits, trig_before, ki;
 
     // Drive one vector of one configuration: d shares, implementation
-    // `impl` (0..3), direction `dec`, vector index `v`. Does not reset, so
-    // the caller decides whether a run starts from a known state.
+    // `impl` (0..3), direction `dec`, vector index `v`, over the parallel pads
+    // or over SPI. Does not reset, so the caller decides whether a run starts
+    // from a known state -- and, since the strap is sampled at reset, the
+    // caller is also responsible for having come up in the right interface.
+    //
+    // Everything but the transport is shared between the two: the same
+    // vectors, the same sharing, the same recombination and the same checks.
     task run_vector;
         input integer d;
         input integer impl;
         input integer dec;
         input integer v;
+        input integer use_spi;
         begin
             runs = runs + 1;
             trig_before = trigger_count;
@@ -361,31 +537,50 @@ module tb;
                 rand_bits(seed, 80);
             end
 
-            send(1, 1);                   // wake
-            send(d == 3, 1);              // ImplSelect: M2 / M3
-            send(mode, 2);                // ModeSelect
-            send(dec != 0, 1);            // ModeDecrypt
+            // The header byte: bit 0 marks it as one, and the rest is the
+            // whole configuration, selected in the frame's first cycle.
+            header = {3'b000, dec != 0, mode, d == 3, 1'b1};
 
-            if (impl == 0) begin
-                send(din_shared, 8 * d);
-                send(rnd, 18 * d * (d - 1));
+            if (use_spi) begin
+                spi_open;
+                spi_send_field({760'b0, header}, 8);
+                if (impl == 0) begin
+                    spi_send_field(din_shared, 8 * d);
+                    spi_send_field(rnd, 18 * d * (d - 1));
+                end else begin
+                    spi_send_field(din_shared, 128 * d);
+                    spi_send_field(key_shared, keybits * d);
+                    spi_send_field(seed, 80);
+                end
+                spi_close;
+
+                spi_poll_done(tx_ok);
             end else begin
-                send(din_shared, 128 * d);
-                send(key_shared, keybits * d);
-                send(seed, 80);
+                send_byte(header);
+                if (impl == 0) begin
+                    send_field(din_shared, 8 * d);
+                    send_field(rnd, 18 * d * (d - 1));
+                end else begin
+                    send_field(din_shared, 128 * d);
+                    send_field(key_shared, keybits * d);
+                    send_field(seed, 80);
+                end
+
+                // Idle the bus while the core reseeds, loads the key and runs.
+                idle;
+
+                wait_done(tx_ok);
             end
 
-            // Idle the line while the core reseeds, loads the key and runs.
-            idle;
-
-            wait_tx_start(tx_ok);
             if (tx_ok !== 1'b1) begin
                 fails = fails + 1;
-                $display("FAIL %0s d=%0d %0s vec %0d: no Tx start pulse within %0d cycles",
-                         impl_name(impl), d, dec ? "decrypt" : "encrypt", v, TX_TIMEOUT);
+                $display("FAIL %0s d=%0d %0s vec %0d %0s: Done never rose within %0d cycles",
+                         impl_name(impl), d, dec ? "decrypt" : "encrypt", v,
+                         use_spi ? "spi" : "par", TX_TIMEOUT);
                 // The driver is wedged; the caller's next reset recovers it.
             end else begin
-                recv(out_bits, result);
+                if (use_spi) spi_recv_field(out_bits, result);
+                else         recv_field(out_bits, result);
 
                 // Recombine the stridded sharing.
                 if (impl == 0)
@@ -396,38 +591,41 @@ module tb;
 
                 if (got !== expected) begin
                     fails = fails + 1;
-                    $display("FAIL %0s d=%0d %0s vec %0d: got %h expected %h",
+                    $display("FAIL %0s d=%0d %0s vec %0d %0s: got %h expected %h",
                              impl_name(impl), d, dec ? "decrypt" : "encrypt", v,
-                             got, expected);
+                             use_spi ? "spi" : "par", got, expected);
                 end else if (trigger_count === trig_before) begin
                     fails = fails + 1;
-                    $display("FAIL %0s d=%0d %0s vec %0d: result correct but Trigger never pulsed",
-                             impl_name(impl), d, dec ? "decrypt" : "encrypt", v);
+                    $display("FAIL %0s d=%0d %0s vec %0d %0s: result correct but Trigger never pulsed",
+                             impl_name(impl), d, dec ? "decrypt" : "encrypt", v,
+                             use_spi ? "spi" : "par");
                 end else begin
-                    $display("ok   %0s d=%0d %0s vec %0d: %h",
-                             impl_name(impl), d, dec ? "decrypt" : "encrypt", v, got);
+                    $display("ok   %0s d=%0d %0s vec %0d %0s: %h",
+                             impl_name(impl), d, dec ? "decrypt" : "encrypt", v,
+                             use_spi ? "spi" : "par", got);
                 end
 
-                // recv returns mid-cycle on the last transmitted bit, and it
-                // is the *next* rising edge that leaves the transmit state.
-                // Driving a wake bit before then would spend it in a state
-                // that ignores Rx, so settle back into STATE_DEFAULT first.
-                idle;
-                @(posedge clk);
-                @(posedge clk);
+                if (!use_spi) begin
+                    // recv_field returns mid-cycle on the last byte, and it is
+                    // the *next* rising edge that leaves the transmit state.
+                    // Strobing a header before then would spend it in a state
+                    // that ignores the bus, so settle into idle first.
+                    idle;
+                    @(posedge clk);
+                    @(posedge clk);
+                end
             end
         end
     endtask
 
     // ------------------------------------------------------------- main
 
-    integer i_impl, i_d, i_dec, i_v, i_swap;
+    integer i_impl, i_d, i_dec, i_v, i_swap, i_spi;
 
     initial begin
         init_vectors;
 
         rst_n = 0;
-        rx = 0;
         // Hold reset over the first 20 clocks, as cocotb's start_up does
         // before it releases rst_n_PAD.
         #(20 * CLK_PERIOD_NS);
@@ -440,9 +638,9 @@ module tb;
                         $display("--- %0s d=%0d %0s (%0d vectors, after reset)",
                                  impl_name(i_impl), i_d,
                                  i_dec ? "decrypt" : "encrypt", NVEC);
-                        do_reset;
+                        do_reset(0);
                         for (i_v = 0; i_v < NVEC; i_v = i_v + 1)
-                            run_vector(i_d, i_impl, i_dec, i_v);
+                            run_vector(i_d, i_impl, i_dec, i_v, 0);
                     end
                 end
             end
@@ -452,10 +650,22 @@ module tb;
         // front, then every run reconfigures the driver on the fly.
         if (DO_SWAP) begin
             $display("--- configuration swap, %0d runs, no reset in between", NSWAP);
-            do_reset;
+            do_reset(0);
             for (i_swap = 0; i_swap < NSWAP; i_swap = i_swap + 1)
                 run_vector(swap_d[i_swap], swap_impl[i_swap], swap_dec[i_swap],
-                           i_swap % VEC_PER_KEYSIZE);
+                           i_swap % VEC_PER_KEYSIZE, 0);
+        end
+
+        // The same driver reached over SPI instead of the parallel pads. The
+        // strap is sampled at reset, so each of these comes up in SPI mode;
+        // the last run follows the one before it without a reset.
+        if (DO_SPI) begin
+            $display("--- SPI front-end, %0d runs", NSPI);
+            for (i_spi = 0; i_spi < NSPI; i_spi = i_spi + 1) begin
+                if (i_spi < NSPI - 1) do_reset(1);
+                run_vector(spi_d[i_spi], spi_impl[i_spi], spi_dec[i_spi],
+                           spi_vec[i_spi], 1);
+            end
         end
 
         $display("--- %0d runs, %0d failures", runs, fails);

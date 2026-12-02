@@ -408,6 +408,46 @@ async def test_mixed_configurations(dut):
     assert len(seen) == 12, f"expected all 12 configurations, covered {len(seen)}"
 
 
+@cocotb.test()
+async def test_sbox_rnd_top_bits_reach_the_gadgets(dut):
+    """Every bit of the Rnd field must actually reach a gadget.
+
+    No known-answer test can see this. Masking is transparent to the value, so
+    a Rnd field that is misaligned -- tail-padded instead of head-padded, say
+    -- still produces the right S-box output while quietly feeding the gadgets
+    constant zeros in place of four bits of the host's randomness. The only
+    observable is the output *sharing*, which on the S-box path is a
+    deterministic function of the input and the randomness alone, there being
+    no PRNG in it.
+
+    So flipping a Rnd bit must change the sharing. The four top bits are the
+    ones a head/tail padding mistake would drop, which is why they are the
+    ones checked.
+    """
+    await start_clock(dut)
+    await reset(dut)
+
+    smaesh = link(dut)
+
+    for nshares in (2, 3):
+        width = sbox_rnd_bits(nshares)
+        base = 0x2D9F4E7B1C6A3058F7B2E49D5C1A8306 & ((1 << width) - 1)
+        ref = await smaesh.run_sbox(0x53, rnd=base, nshares=nshares, raw=True)
+
+        for bit in range(width - 4, width):
+            flipped = await smaesh.run_sbox(
+                0x53, rnd=base ^ (1 << bit), nshares=nshares, raw=True
+            )
+            assert flipped != ref, (
+                f"d={nshares}: flipping Rnd bit {bit} left the output sharing "
+                f"at {ref:#x} -- that bit is not reaching the gadgets, which "
+                f"is what a misaligned Rnd field looks like"
+            )
+            logger.info(
+                "d=%d Rnd bit %d: sharing %#x -> %#x", nshares, bit, ref, flipped
+            )
+
+
 # ---------------------------------------------------------------------------
 # The byte-wide interface itself: strobe pacing and header validation. Neither
 # has a bit-serial counterpart -- the old protocol had no framing at all, so a

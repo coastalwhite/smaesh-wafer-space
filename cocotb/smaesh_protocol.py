@@ -355,7 +355,7 @@ class SmaeshLink:
         return result
 
     async def run_sbox(
-        self, value: int, rnd=None, decrypt=False, nshares=2, gap=0
+        self, value: int, rnd=None, decrypt=False, nshares=2, gap=0, raw=False
     ) -> int:
         """Drive one standalone masked S-box evaluation and return the byte.
 
@@ -387,9 +387,11 @@ class SmaeshLink:
 
         self.idle()
 
-        result = recombine(
-            await self.recv_result(byte_bits, gap=gap), nshares, nbytes=1
-        )
+        shares = await self.recv_result(byte_bits, gap=gap)
+        # `raw` hands back the sharing instead of the value it recombines to.
+        # The value cannot depend on the randomness -- that is what masking
+        # means -- so the sharing is the only place a randomness bug shows.
+        result = shares if raw else recombine(shares, nshares, nbytes=1)
 
         self.idle()
         await RisingEdge(self.clk)
