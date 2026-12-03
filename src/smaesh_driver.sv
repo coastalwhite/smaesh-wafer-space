@@ -9,13 +9,27 @@ module smaesh_driver(
     input wire clk,
     input wire rst_n,
 
-    input wire Rx,
-    output wire Tx,
+    // Receive: a byte is accepted on every cycle where Strobe is high.
+    input wire [7:0] DataIn,
+    input wire Strobe,
+
+    // Transmit: DataOut holds the current result byte for as long as Done is
+    // high, and Strobe advances to the next one.
+    output wire [7:0] DataOut,
+    output wire Done,
+
+    // Abandon a frame that is still being received and go back to idle.
+    input wire Abort,
+
+    // The state register.
+    output wire [3:0] StateDbg,
+
 	output wire Trigger
 );
     // Input sharing, then the result sharing. Their lifetimes do not overlap.
-    // Shifts left both ways: Rx in at bit 0, Tx out from bit 255 (d=2) or
-    // bit 383 (d=3), depending on ImplSelect.
+    // Shifts left a byte at a time both ways: DataIn in at bits [7:0], DataOut
+    // out from bits [255:248] (d=2) or [383:376] (d=3), depending on
+    // ImplSelect.
     reg [383:0] Data;
     // Key.
     //
@@ -37,9 +51,6 @@ module smaesh_driver(
     // State register for handling encryption.
     reg        [3:0] State;
     localparam [3:0] STATE_DEFAULT         = 4'b0000;
-    localparam [3:0] STATE_RX_IMPL_SELECT  = 4'b0001;
-    localparam [3:0] STATE_RX_MODE_SELECT  = 4'b0010;
-    localparam [3:0] STATE_RX_MODE_DECRYPT = 4'b0011;
     localparam [3:0] STATE_RX_DATA_IN      = 4'b0100;
     localparam [3:0] STATE_RX_KEY_IN       = 4'b0101;
     localparam [3:0] STATE_RX_SEED         = 4'b0110;
@@ -61,10 +72,8 @@ module smaesh_driver(
     localparam IMPL_M3 = 1'b1;
 
     wire Smaesh2GatedClk, Smaesh3GatedClk, Sbox2GatedClk, Sbox3GatedClk;
-    // Don't clock gate when resetting or when we don't know the core yet. Cores
-    // should still have a few cycles to settle and cool down when transferring
-    // data.
-    wire CoresOpen = ~rst_n | (State == STATE_DEFAULT | State == STATE_RX_IMPL_SELECT | State == STATE_RX_MODE_SELECT);
+    // Don't clock gate when resetting or when we don't know the core yet.
+    wire CoresOpen = ~rst_n | (State == STATE_DEFAULT);
     `CLK_GATE(clkgate_aes2,  clk, (CoresOpen | ((ImplSelect == IMPL_M2) & (ModeSelect != MODE_SELECT_SBOX))), 1'b0, Smaesh2GatedClk)
     `CLK_GATE(clkgate_aes3,  clk, (CoresOpen | ((ImplSelect == IMPL_M3) & (ModeSelect != MODE_SELECT_SBOX))), 1'b0, Smaesh3GatedClk)
     `CLK_GATE(clkgate_sbox2, clk, (CoresOpen | ((ImplSelect == IMPL_M2) & (ModeSelect == MODE_SELECT_SBOX))), 1'b0, Sbox2GatedClk)
@@ -149,6 +158,9 @@ module smaesh_driver(
                                          + SBOX_M2_RND_BUS2 + SBOX_M2_RND_BUS3;
     localparam integer SBOX_M3_RND_TOTAL = SBOX_M3_RND_BUS0 + SBOX_M3_RND_BUS1
                                          + SBOX_M3_RND_BUS2 + SBOX_M3_RND_BUS3;
+
+    localparam integer SBOX_M2_RND_BYTES = (SBOX_M2_RND_TOTAL + 7) / 8;  //  5
+    localparam integer SBOX_M3_RND_BYTES = (SBOX_M3_RND_TOTAL + 7) / 8;  // 14
 
     wire SboxMode = ModeSelect == MODE_SELECT_SBOX;
 
@@ -236,25 +248,25 @@ module smaesh_driver(
     wire [9:0] NextStateCtr = StateCtr + 1;
     localparam [7:0] LutModeSelectToCfg = 8'b10_01_00_00;
 
-    // Per-state counter limits.
-    wire [9:0] DinStateCtrMax = (ImplSelect == IMPL_M2)
-        ? ((ModeSelect == MODE_SELECT_SBOX) ? (2*8 - 1) : (2*128 - 1))
-        : ((ModeSelect == MODE_SELECT_SBOX) ? (3*8 - 1) : (3*128 - 1));
+    // Per-state counter limits, now counted in bytes rather than bits.
+    wire [9:0] DinByteCtrMax = (ImplSelect == IMPL_M2)
+        ? ((ModeSelect == MODE_SELECT_SBOX) ? (2 - 1) : (2*16 - 1))
+        : ((ModeSelect == MODE_SELECT_SBOX) ? (3 - 1) : (3*16 - 1));
 
     // In S-Box mode the Key register contains the randomness.
-    wire [9:0] KeyStateCtrMax = (ImplSelect == IMPL_M2)
+    wire [9:0] KeyByteCtrMax = (ImplSelect == IMPL_M2)
         ? (
-            (ModeSelect == MODE_SELECT_SBOX) ? (10'(SBOX_M2_RND_TOTAL - 1)) : (
-            (ModeSelect == MODE_SELECT_AES128) ? (2*128 - 1) : (
-            (ModeSelect == MODE_SELECT_AES192) ? (2*192 - 1) : (
-                                                 (2*256 - 1)
+            (ModeSelect == MODE_SELECT_SBOX) ? (10'(SBOX_M2_RND_BYTES - 1)) : (
+            (ModeSelect == MODE_SELECT_AES128) ? (2*16 - 1) : (
+            (ModeSelect == MODE_SELECT_AES192) ? (2*24 - 1) : (
+                                                 (2*32 - 1)
             )))
         )
         : (
-            (ModeSelect == MODE_SELECT_SBOX) ? (10'(SBOX_M3_RND_TOTAL - 1)) : (
-            (ModeSelect == MODE_SELECT_AES128) ? (3*128 - 1) : (
-            (ModeSelect == MODE_SELECT_AES192) ? (3*192 - 1) : (
-                                                 (3*256 - 1)
+            (ModeSelect == MODE_SELECT_SBOX) ? (10'(SBOX_M3_RND_BYTES - 1)) : (
+            (ModeSelect == MODE_SELECT_AES128) ? (3*16 - 1) : (
+            (ModeSelect == MODE_SELECT_AES192) ? (3*24 - 1) : (
+                                                 (3*32 - 1)
             )))
         );
     wire [9:0] ExecKeyStateCtrMax = (ImplSelect == IMPL_M2)
@@ -276,9 +288,9 @@ module smaesh_driver(
                                                  (((3 * 256) / 32) - 1)
             ))
         );
-    wire [9:0] TxSendStateCtrMax = SboxMode
-        ? ((ImplSelect == IMPL_M2) ? (2*8 - 1) : (3*8 - 1))
-        : ((ImplSelect == IMPL_M2) ? 10'd255   : 10'd383);
+    wire [9:0] TxSendByteCtrMax = SboxMode
+        ? ((ImplSelect == IMPL_M2) ? (2 - 1)    : (3 - 1))
+        : ((ImplSelect == IMPL_M2) ? (2*16 - 1) : (3*16 - 1));
 
 	wire SmaeshSeedReady_I = (ImplSelect == IMPL_M2) ? Smaesh2SeedReady_I : Smaesh3SeedReady_I;
 	wire SmaeshKeyReady_I = (ImplSelect == IMPL_M2) ? Smaesh2KeyReady_I : Smaesh3KeyReady_I;
@@ -309,11 +321,19 @@ module smaesh_driver(
     assign Smaesh3DataValid_I = State == STATE_EXEC_INIT & ImplSelect == IMPL_M3;
     assign Smaesh3Ready_O = State == STATE_EXEC_FINISH & ImplSelect == IMPL_M3;
 
-    assign Tx = (State == STATE_TX_SEND)
+    wire TxActive = (State == STATE_TX_START) | (State == STATE_TX_SEND);
+
+    assign Done = TxActive;
+    assign StateDbg = State;
+
+    wire AbortOk = (State == STATE_RX_DATA_IN)
+                 | (State == STATE_RX_KEY_IN)
+                 | (State == STATE_RX_SEED);
+    assign DataOut = TxActive
 	    ? (SboxMode
-	        ? ((ImplSelect == IMPL_M2) ? Data[2*8 - 1] : Data[3*8 - 1])
-	        : ((ImplSelect == IMPL_M2) ? Data[255]     : Data[383]))
-		: (State == STATE_TX_START);
+	        ? ((ImplSelect == IMPL_M2) ? Data[2*8 - 1 -: 8] : Data[3*8 - 1 -: 8])
+	        : ((ImplSelect == IMPL_M2) ? Data[255 -: 8]     : Data[383 -: 8]))
+		: 8'b0;
 
 	// Marks the computation in either mode:
 	// - Full AES: STATE_EXEC_INIT -> STATE_EXEC_FULL -> STATE_EXEC_FINISH
@@ -337,7 +357,12 @@ module smaesh_driver(
             Key         <= 768'b0;
             Seed        <= 80'b0;
         end
-        else case (State)
+        else begin
+        case (State)
+            // Idle, and the header byte is consumed here: there is no separate
+            // wake bit to wait for any more, so bit 0 of the header doubles as
+            // one. A strobed byte with bit 0 clear is rejected and we stay put,
+            // which keeps a stale or floating bus from starting a run.
             STATE_DEFAULT: begin 
                 StateCtr    <= 10'b0;
                 ImplSelect  <= IMPL_M2;
@@ -349,55 +374,46 @@ module smaesh_driver(
                 Key         <= 768'b0;
                 Seed        <= 80'b0;
 
-                if (Rx) State <= STATE_RX_IMPL_SELECT;
-            end
+                if (Strobe & DataIn[0]) begin
+                    ImplSelect  <= DataIn[1];
+                    ModeSelect  <= DataIn[3:2];
+                    ModeDecrypt <= DataIn[4];
 
-            // Receive configuration.
-            STATE_RX_IMPL_SELECT: begin 
-                ImplSelect <= Rx;
-				State <= STATE_RX_MODE_SELECT;
-            end
-            STATE_RX_MODE_SELECT: begin 
-                ModeSelect <= {ModeSelect[0], Rx};
-                
-                if (StateCtr[0]) State <= STATE_RX_MODE_DECRYPT;
-                StateCtr[0] <= ~StateCtr[0];
-            end
-            STATE_RX_MODE_DECRYPT: begin 
-                ModeDecrypt <= Rx;
-
-                State <= STATE_RX_DATA_IN;
+                    State <= STATE_RX_DATA_IN;
+                end
             end
 
             // Receive main data chunks.
-            STATE_RX_DATA_IN: begin
-                Data <= {Data[382:0], Rx};
+            STATE_RX_DATA_IN: if (Strobe) begin
+                Data <= {Data[375:0], DataIn};
 
-                if (StateCtr == DinStateCtrMax) begin
+                if (StateCtr == DinByteCtrMax) begin
                     State <= STATE_RX_KEY_IN;
                     StateCtr <= 10'b0;
                 end
                 else StateCtr <= NextStateCtr;
             end
-            STATE_RX_KEY_IN: begin
-                Key <= {Key[766:0], Rx};
+            STATE_RX_KEY_IN: if (Strobe) begin
+                Key <= {Key[759:0], DataIn};
 
-                if (StateCtr == KeyStateCtrMax) begin
+                if (StateCtr == KeyByteCtrMax) begin
                     State <= SboxMode ? STATE_EXEC_INIT : STATE_RX_SEED;
                     StateCtr <= 10'b0;
                 end
                 else StateCtr <= NextStateCtr;
             end
             STATE_RX_SEED: begin : SEED_RCV
-                localparam [9:0] SeedStateCtrMax = 80 - 1;
+                localparam [9:0] SeedByteCtrMax = (80 / 8) - 1;
 
-                Seed <= {Seed[78:0], Rx};
+                if (Strobe) begin
+                    Seed <= {Seed[71:0], DataIn};
 
-                if (StateCtr == SeedStateCtrMax) begin
-                    State <= STATE_EXEC_RESEED;
-                    StateCtr <= 10'b0;
+                    if (StateCtr == SeedByteCtrMax) begin
+                        State <= STATE_EXEC_RESEED;
+                        StateCtr <= 10'b0;
+                    end
+                    else StateCtr <= NextStateCtr;
                 end
-                else StateCtr <= NextStateCtr;
             end
 
             // Execute the encryption/decryption operation.
@@ -447,12 +463,11 @@ module smaesh_driver(
                 State <= STATE_TX_START;
             end
 
-            // Transmit the result back.
             STATE_TX_START: State <= STATE_TX_SEND;
-            STATE_TX_SEND: begin
-                Data <= {Data[382:0], 1'b0};
+            STATE_TX_SEND: if (Strobe) begin
+                Data <= {Data[375:0], 8'b0};
 
-                if (StateCtr == TxSendStateCtrMax) begin
+                if (StateCtr == TxSendByteCtrMax) begin
                     State <= STATE_DEFAULT;
                     StateCtr <= 10'b0;
                 end
@@ -461,6 +476,13 @@ module smaesh_driver(
 
             default: State <= STATE_DEFAULT;
         endcase
+
+        // After the case, so it wins over whatever the current state assigned.
+        if (Abort & AbortOk) begin
+            State    <= STATE_DEFAULT;
+            StateCtr <= 10'b0;
+        end
+        end
     end
 endmodule
 

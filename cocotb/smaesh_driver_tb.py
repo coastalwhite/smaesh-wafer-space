@@ -1,12 +1,16 @@
 # SPDX-FileCopyrightText: © 2025 Project Template Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Testbench for the bit-serial SMAesH driver, standalone.
+"""Testbench for the byte-wide SMAesH driver, standalone.
 
-This drives the driver's own Rx/Tx ports with no pads in the way, and carries
-the functional coverage: both implementations (d=2 and d=3), every key size,
-both directions, and runs chained without an intervening reset. chip_top_tb
-covers the same driver reached through the chip's pads, and only needs one
-vector to show the wiring is right.
+This drives the driver's own DataIn/Strobe/DataOut/Done ports with no pads in
+the way, and carries the functional coverage: both implementations (d=2 and
+d=3), every key size, both directions, and runs chained without an intervening
+reset. chip_top_tb covers the same driver reached through the chip's pads, and
+only needs one vector to show the wiring is right.
+
+It also covers the two things the byte-wide interface added that the
+bit-serial one had no equivalent of: that the driver stalls while Strobe is
+low, and that it rejects a header byte whose bit 0 is clear.
 
 See smaesh_protocol.py for the wire format.
 """
@@ -24,8 +28,10 @@ from cocotb_tools.runner import get_runner
 from smaesh_protocol import (
     INV_SBOX,
     SBOX,
+    ModeSelect,
     SmaeshLink,
     check,
+    header_byte,
     load_kat,
     sbox_rnd_bits,
 )
@@ -61,24 +67,33 @@ async def start_clock(dut):
 
 
 async def reset(dut):
-    dut.Rx.value = 0
+    dut.DataIn.value = 0
+    dut.Strobe.value = 0
+    # Only the SPI front-end ever raises this; see spi_slave.sv.
+    dut.Abort.value = 0
     dut.rst_n.value = 0
     await Timer(5 * CLK_PERIOD_NS, "ns")
     dut.rst_n.value = 1
-    # Land on a clean edge so the bit stream below is phase-aligned.
+    # Land on a clean edge so the byte stream below is phase-aligned.
     await RisingEdge(dut.clk)
 
 
 def link(dut):
     """A SmaeshLink onto the driver's own ports."""
 
-    def set_rx(bit):
-        dut.Rx.value = bit
+    def set_data_in(byte):
+        dut.DataIn.value = byte
 
-    def get_tx():
-        return int(dut.Tx.value)
+    def set_strobe(bit):
+        dut.Strobe.value = bit
 
-    return SmaeshLink(dut.clk, set_rx, get_tx)
+    def get_data_out():
+        return int(dut.DataOut.value)
+
+    def get_done():
+        return int(dut.Done.value)
+
+    return SmaeshLink(dut.clk, set_data_in, set_strobe, get_data_out, get_done)
 
 
 def describe(nshares, keysize, decrypt):
@@ -86,7 +101,7 @@ def describe(nshares, keysize, decrypt):
     return f"d={nshares} AES-{keysize} {'decrypt' if decrypt else 'encrypt'}"
 
 
-async def run_vector(smaesh, nshares, keysize, decrypt, vector, what=None):
+async def run_vector(smaesh, nshares, keysize, decrypt, vector, what=None, gap=0):
     """Drive one KAT vector in the given configuration and check the result.
 
     The same vector runs either way round: encryption feeds the plaintext and
@@ -98,7 +113,9 @@ async def run_vector(smaesh, nshares, keysize, decrypt, vector, what=None):
 
     data_in, expected = (ciphertext, plaintext) if decrypt else (plaintext, ciphertext)
 
-    got = await smaesh.run_block(key, data_in, decrypt=decrypt, nshares=nshares)
+    got = await smaesh.run_block(
+        key, data_in, decrypt=decrypt, nshares=nshares, gap=gap
+    )
     check(got, expected, what or describe(nshares, keysize, decrypt), key, data_in)
     logger.info(
         "%s: %s -> %s", what or describe(nshares, keysize, decrypt),
@@ -176,9 +193,11 @@ async def test_d3_aes128_decrypt(dut):
 SBOX_BYTES = [0x00, 0x01, 0x53, 0x7F, 0x80, 0xAB, 0xFF]
 
 
-async def run_sbox_value(smaesh, nshares, value, decrypt=False, rnd=None):
+async def run_sbox_value(smaesh, nshares, value, decrypt=False, rnd=None, gap=0):
     table = INV_SBOX if decrypt else SBOX
-    got = await smaesh.run_sbox(value, rnd=rnd, decrypt=decrypt, nshares=nshares)
+    got = await smaesh.run_sbox(
+        value, rnd=rnd, decrypt=decrypt, nshares=nshares, gap=gap
+    )
     assert got == table[value], (
         f"d={nshares} {'inverse ' if decrypt else ''}S-box({value:#04x}) "
         f"with rnd={'default' if rnd is None else hex(rnd)} "
@@ -389,6 +408,115 @@ async def test_mixed_configurations(dut):
     assert len(seen) == 12, f"expected all 12 configurations, covered {len(seen)}"
 
 
+@cocotb.test()
+async def test_sbox_rnd_top_bits_reach_the_gadgets(dut):
+    """Every bit of the Rnd field must actually reach a gadget.
+
+    No known-answer test can see this. Masking is transparent to the value, so
+    a Rnd field that is misaligned -- tail-padded instead of head-padded, say
+    -- still produces the right S-box output while quietly feeding the gadgets
+    constant zeros in place of four bits of the host's randomness. The only
+    observable is the output *sharing*, which on the S-box path is a
+    deterministic function of the input and the randomness alone, there being
+    no PRNG in it.
+
+    So flipping a Rnd bit must change the sharing. The four top bits are the
+    ones a head/tail padding mistake would drop, which is why they are the
+    ones checked.
+    """
+    await start_clock(dut)
+    await reset(dut)
+
+    smaesh = link(dut)
+
+    for nshares in (2, 3):
+        width = sbox_rnd_bits(nshares)
+        base = 0x2D9F4E7B1C6A3058F7B2E49D5C1A8306 & ((1 << width) - 1)
+        ref = await smaesh.run_sbox(0x53, rnd=base, nshares=nshares, raw=True)
+
+        for bit in range(width - 4, width):
+            flipped = await smaesh.run_sbox(
+                0x53, rnd=base ^ (1 << bit), nshares=nshares, raw=True
+            )
+            assert flipped != ref, (
+                f"d={nshares}: flipping Rnd bit {bit} left the output sharing "
+                f"at {ref:#x} -- that bit is not reaching the gadgets, which "
+                f"is what a misaligned Rnd field looks like"
+            )
+            logger.info(
+                "d=%d Rnd bit %d: sharing %#x -> %#x", nshares, bit, ref, flipped
+            )
+
+
+# ---------------------------------------------------------------------------
+# The byte-wide interface itself: strobe pacing and header validation. Neither
+# has a bit-serial counterpart -- the old protocol had no framing at all, so a
+# host that lost cycle alignment had no way back short of a reset.
+# ---------------------------------------------------------------------------
+
+
+@cocotb.test()
+async def test_strobe_gaps(dut):
+    """The driver must stall, not advance, on cycles where Strobe is low.
+
+    Every byte of the frame is followed by idle cycles, in both directions, so
+    the receive counters, the Data/Key/Seed shift registers and the transmit
+    counter all have to hold across them. A driver that ignored Strobe and
+    counted clocks instead would consume the idle cycles as data and produce
+    garbage; one that advanced its counter but not its register, or the other
+    way round, would too.
+
+    Run at a couple of gap widths because a one-cycle gap and a wider one fail
+    differently: the first catches a register that updates unconditionally,
+    the second a counter that does.
+    """
+    await start_clock(dut)
+    await reset(dut)
+
+    smaesh = link(dut)
+    vector = load_kat("ECBGFSbox128.rsp", limit=1)[0]
+
+    for gap in (1, 3):
+        await run_vector(
+            smaesh, 2, 128, False, vector, what=f"d=2 gap={gap}", gap=gap
+        )
+        await run_sbox_value(smaesh, 3, 0x53, gap=gap)
+
+
+@cocotb.test()
+async def test_header_bit0_rejected(dut):
+    """A strobed byte with bit 0 clear must not start a run.
+
+    Bit 0 is what the wake bit became, and the pull-down that used to keep a
+    floating Rx from starting a transaction is gone -- there are eight input
+    pads now, and the host strobes them. So the check is the only thing
+    standing between a stale or floating bus and a run on garbage
+    configuration.
+
+    The proof is that a real frame still works afterwards: had any of these
+    bytes been taken as a header, the driver would be somewhere in its receive
+    path and the following frame would land in the wrong field and mismatch.
+    """
+    await start_clock(dut)
+    await reset(dut)
+
+    smaesh = link(dut)
+
+    # All-zero, all-ones-but-bit-0, and a byte that would otherwise select a
+    # valid configuration -- d=3, AES-256, decrypt -- if bit 0 were ignored.
+    for bad in (0x00, 0xFE, header_byte(3, ModeSelect.AES256, True) & 0xFE):
+        assert bad & 1 == 0, f"{bad:#04x} is a valid header, not a rejected one"
+        await smaesh.send_byte(bad)
+
+    smaesh.idle()
+    await RisingEdge(dut.clk)
+
+    assert int(dut.Done.value) == 0, "Done rose on a rejected header"
+
+    vector = load_kat("ECBGFSbox128.rsp", limit=1)[0]
+    await run_vector(smaesh, 2, 128, False, vector, what="frame after bad headers")
+
+
 def smaesh_driver_runner():
     if not smaesh_hdl.is_dir():
         raise SystemExit(
@@ -420,7 +548,7 @@ def smaesh_driver_runner():
         hdl_toplevel=hdl_toplevel,
         defines={},
         always=True,
-        includes=[smaesh_hdl],
+        includes=[smaesh_hdl, REPO_PATH / "src"],
         build_args=build_args,
         waves=waves,
     )
