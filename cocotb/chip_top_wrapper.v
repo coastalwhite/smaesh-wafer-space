@@ -75,8 +75,10 @@ module chip_top_wrapper (
 `ifdef USE_POWER_PINS
         .VDD        (VDD),
         .VSS        (VSS),
+`ifndef GL
         .DVDD       (DVDD),
         .DVSS       (DVSS),
+`endif
 `endif
         .clk_PAD    (clk),
         .rst_n_PAD  (rst_n),

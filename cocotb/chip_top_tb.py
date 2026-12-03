@@ -253,9 +253,9 @@ def chip_top_runner():
             sources.append(Path(pdk_root) / pdk / "libs.ref" / scl / "verilog" / "primitives.v")
 
         # We use the powered netlist
-        sources.append(proj_path / f"../final/pnl/{chip_top}.pnl.v")
+        sources.append(proj_path / f"../spi-final/final/pnl/{chip_top}.pnl.v")
 
-        defines.update({"FUNCTIONAL": True, "USE_POWER_PINS": True})
+        defines.update({"FUNCTIONAL": True, "USE_POWER_PINS": True, "GL": True})
     else:
         if not smaesh_hdl.is_dir():
             raise SystemExit(
