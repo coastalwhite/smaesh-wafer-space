@@ -7,14 +7,26 @@ SHELL        := /bin/bash
 #   pre   the pre-layout (synthesis) netlist NETLIST, hierarchical as it is
 #   post  the post-layout netlist FINAL (flat), with the hierarchy of NETLIST
 #         put back by reconstruct_hierarchy.py; NETLIST must come from the same LibreLane run
-STAGE      ?= pre
+STAGE      ?= post
 NETLIST    ?= ../librelane/runs/RUN_*/06-yosys-synthesis/chip_top.nl.v
-FINAL      ?= ../final/nl/chip_top.nl.v
+FINAL      ?= ../librelane/runs/RUN_*/final/nl/chip_top.nl.v
 REHIER     ?= reconstruct_hierarchy.py
 # top module of the netlist
 TOP        ?= chip_top
 ifeq ($(filter pre post,$(STAGE)),)
 $(error STAGE must be pre or post, not '$(STAGE)')
+endif
+# the input netlists must exist (otherwise the gadget list cannot be made and
+# make only reports a missing rule for the first gadget target)
+ifeq ($(filter clean distclean,$(MAKECMDGOALS)),)
+ifeq ($(wildcard $(NETLIST)),)
+$(error NETLIST=$(NETLIST) not found: set NETLIST to the synthesis netlist, e.g. NETLIST=.../06-yosys-synthesis/chip_top.nl.v)
+endif
+ifeq ($(STAGE),post)
+ifeq ($(wildcard $(FINAL)),)
+$(error STAGE=post: FINAL=$(FINAL) not found: set FINAL to the post-layout netlist of the same run, e.g. FINAL=.../final/nl/chip_top.nl.v)
+endif
+endif
 endif
 # all work files of a stage go into pre/ or post/
 W          := $(STAGE)/

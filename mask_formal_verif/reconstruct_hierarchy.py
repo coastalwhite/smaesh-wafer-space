@@ -609,6 +609,8 @@ def check(final_v, synth_json, flat_json):
     J = json.load(open(flat_json))['modules']
     top = next(n for n, m in J.items() if m['attributes'].get('top'))
     M = J[top]
+    # newer Yosys flatten leaves one $scopeinfo cell per flattened instance
+    M["cells"] = {n: c for n, c in M["cells"].items() if c["type"] != "$scopeinfo"}
     got = {}
     gotpins = {}
     # synthesis buffers reconstruct_hierarchy put back (removed by place-and-route) are wires too
