@@ -351,7 +351,7 @@ distclean:
 # cores. QUICK_GADGET must be an instance in the d=2 core (00..11; see
 # $(STAGE)/gadgets.mk), the d=3 ones take hours in SILVER.
 # ---------------------------------------------------------------------------
-QUICK_GADGET ?= MSKg16mul_hpc3_00
+QUICK_GADGET ?= MSKg4mul_hpc3_00
 
 .PHONY: quick
 quick: $(W)gadgets/$(QUICK_GADGET).silver.log matchi

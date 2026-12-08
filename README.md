@@ -49,9 +49,9 @@ such as [SILVER](https://github.com/Chair-for-Security-Engineering/SILVER),
 [MATCHI](https://github.com/cassiersg/matchi).
 
 Go to the `mask_formal_verif` folder and run `make quick` for a quick SILVER
-check of the 2-share 4-bit multiplication gadgets as well as a MATCHI compositional
+check of the 2-share 2-bit multiplication gadgets as well as a MATCHI compositional
 security check of both SMAesH cores (~20 minutes). To check all gadgets in the
-netlist exhaustively, run `make all`. This may take many hours.
+netlist, run `make all`. This may take many hours.
 
 [Template]: https://github.com/wafer-space/gf180mcu-project-template
 [SMAesH]: https://github.com/simple-crypto/SMAesH
