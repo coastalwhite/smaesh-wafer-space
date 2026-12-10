@@ -24,8 +24,7 @@ simply run `nix-shell`. This might take some time on the first invocation. All
 the following commands assume you are in this shell.
 
 When setting up, you should clone the SMAesH source code in its submodule, run
-`git -c url."https://github.com/".insteadOf="git@github.com:" submodule update 
---init --recursive`.
+`git submodule update --init --recursive`.
 
 To clone the latest PDK version via
 [Ciel](https://github.com/fossi-foundation/ciel), run `make clone-pdk`.
