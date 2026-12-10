@@ -1,6 +1,6 @@
 # SMAesH for WaferSpace
 
-> Templated on [WaferSpace gf180mcu Project Template][Template].
+> Templated on [WaferSpace gf180mcu Project Template][Template] (latest changes from 48bdcd3523d717058729a10a1b3212d2a7d5a1bb).
 
 This is an implementation of [SMAesH], the masked AES block cipher IP, for
 a wafer.space multi-project wafer run. The goal is for this chip to be used for
