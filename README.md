@@ -14,6 +14,7 @@ code, including:
 - A trigger signal to simplify trace collection
 - End-to-end testing of the RTL and the gate-level
 - Synthesis configuration and instructions
+- A [table][Pinout Table] of the final pinout
 
 ## Building
 
@@ -54,3 +55,4 @@ netlist, run `make all`. This may take many hours.
 
 [Template]: https://github.com/wafer-space/gf180mcu-project-template
 [SMAesH]: https://github.com/simple-crypto/SMAesH
+[Pinout Table]: ./docs/Pins.md
